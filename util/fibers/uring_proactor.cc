@@ -888,32 +888,28 @@ void UringProactor::MainLoop(detail::Scheduler* scheduler) {
 
       ReapCompletions(cqe_count, cqes, dispatcher);
 
-      if (ShouldPollL2Tasks()) {
-        RunL2Tasks(scheduler);
-      }
       ResetBusyPoll();
     }
 
+    bool restart_tight_loop = false;
     if (scheduler->Run(FiberPriority::NORMAL) == RunFiberResult::HAS_ACTIVE) {
       // all our ready fibers have been processed. Lets try to submit more sqes.
-      jump_from = JUMP_FROM_READY;
       ResetBusyPoll();
-
-      continue;
-    }
-
-    if (has_cpu_work || io_uring_sq_ready(&ring_) > 0) {
-      jump_from = JUMP_FROM_READY;
+      restart_tight_loop = true;
+    } else if (has_cpu_work || io_uring_sq_ready(&ring_) > 0) {
       ResetBusyPoll();
-      continue;
+      restart_tight_loop = true;
+    } else if (scheduler->Run(FiberPriority::BACKGROUND) == RunFiberResult::HAS_ACTIVE ||
+               io_uring_sq_ready(&ring_) > 0) {
+      restart_tight_loop = true;
     }
 
-    if (scheduler->Run(FiberPriority::BACKGROUND) == RunFiberResult::HAS_ACTIVE) {
-      jump_from = JUMP_FROM_READY;
-      continue;
-    }
-
-    if (io_uring_sq_ready(&ring_) > 0) {
+    if (restart_tight_loop) {
+      // Continuously busy work skips RunL2Tasks() below; poll it periodically using the
+      // already-sampled busy_poll_start_cycle_ so sleepers and terminated fibers do not starve.
+      if (ABSL_PREDICT_FALSE(ShouldPollL2Tasks(busy_poll_start_cycle_))) {
+        RunL2Tasks(scheduler);
+      }
       jump_from = JUMP_FROM_READY;
       continue;
     }
