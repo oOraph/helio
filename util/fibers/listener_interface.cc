@@ -120,6 +120,15 @@ void ListenerInterface::RunAcceptLoop() {
     FiberSocketBase::AcceptResult res = sock_->Accept();
     if (!res.has_value()) {
       FiberSocketBase::error_code ec = res.error();
+      // Out of fds or socket memory: the connection stays in the backlog, so back off and retry
+      // instead of tearing the listener down.
+      if (ec == errc::too_many_files_open || ec == errc::too_many_files_open_in_system ||
+          ec == errc::no_buffer_space || ec == errc::not_enough_memory) {
+        LOG_EVERY_T(WARNING, 1) << "Error calling accept " << ec << "/" << ec.message()
+                                << ", retrying";
+        ThisFiber::SleepFor(10ms);
+        continue;
+      }
       if (ec != errc::connection_aborted) {
         LOG(WARNING) << "Error calling accept " << ec << "/" << ec.message();
       }
@@ -431,12 +440,17 @@ void ListenerInterface::SetMaxClients(uint32_t max_clients) {
   // We usually have 2 open files per proactor and ~10 more open files
   // for the rest. Taking 150 as a reasonable upper bound.
   const uint32_t kResidualOpenFiles = 150;
-  uint32_t wanted_limit = max_clients + kResidualOpenFiles;
+  rlim_t wanted_limit = max_clients + kResidualOpenFiles;
 
   struct rlimit lim;
   if (getrlimit(RLIMIT_NOFILE, &lim) == -1) {
     LOG(ERROR) << "Error in getrlimit: " << strerror(errno);
     return;
+  }
+
+  // The residual is only a guess, so take the whole hard limit when it is higher.
+  if (lim.rlim_max != RLIM_INFINITY && lim.rlim_max > wanted_limit) {
+    wanted_limit = lim.rlim_max;
   }
 
   if (lim.rlim_cur < wanted_limit) {

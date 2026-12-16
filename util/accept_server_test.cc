@@ -3,6 +3,9 @@
 //
 #include "util/accept_server.h"
 
+#include <sys/resource.h>
+#include <unistd.h>
+
 #include <thread>
 
 #include <boost/beast/http/dynamic_body.hpp>
@@ -197,6 +200,42 @@ void RunClient(FiberSocketBase* fs) {
 TEST_P(AcceptServerTest, Basic) {
   LOG(INFO) << "Running Basic test for " << (UseIPv6() ? "IPv6" : "IPv4");
   client_sock_->proactor()->Await([&] { RunClient(client_sock_.get()); });
+}
+
+TEST_P(AcceptServerTest, AcceptRetriesAfterEmfile) {
+  struct rlimit orig;
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &orig));
+
+  // Fill the fd table so that the server's accept() fails with EMFILE.
+  int top = dup(0);
+  ASSERT_GE(top, 0);
+  close(top);
+  struct rlimit lim = orig;
+  lim.rlim_cur = top + 64;
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &lim));
+
+  vector<int> fillers;
+  for (int fd = dup(0); fd >= 0; fd = dup(0))
+    fillers.push_back(fd);
+  ASSERT_EQ(EMFILE, errno);
+
+  // One fd for the client socket; the kernel completes its handshake from the backlog.
+  close(fillers.back());
+  fillers.pop_back();
+  ProactorBase* pb = client_sock_->proactor();
+  unique_ptr<FiberSocketBase> sock(pb->CreateSocket());
+  pb->Await([&] { ASSERT_FALSE(sock->Connect(ep_)); });
+
+  this_thread::sleep_for(50ms);  // let the accept loop hit EMFILE
+
+  for (int fd : fillers)
+    close(fd);
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &orig));
+
+  pb->Await([&] {
+    RunClient(sock.get());
+    std::ignore = sock->Close();
+  });
 }
 
 TEST_P(AcceptServerTest, Break) {
