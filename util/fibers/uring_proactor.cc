@@ -899,9 +899,16 @@ void UringProactor::MainLoop(detail::Scheduler* scheduler) {
     } else if (has_cpu_work || io_uring_sq_ready(&ring_) > 0) {
       ResetBusyPoll();
       restart_tight_loop = true;
-    } else if (scheduler->Run(FiberPriority::BACKGROUND) == RunFiberResult::HAS_ACTIVE ||
-               io_uring_sq_ready(&ring_) > 0) {
-      restart_tight_loop = true;
+    } else {
+      // Run() returns EXHAUSTED once the last ready fiber blocks, so check for work beforehand.
+      bool had_background = scheduler->HasReady(FiberPriority::BACKGROUND);
+      RunFiberResult background_res = scheduler->Run(FiberPriority::BACKGROUND);
+      if (had_background) {
+        ResetBusyPoll();
+      }
+      if (background_res == RunFiberResult::HAS_ACTIVE || io_uring_sq_ready(&ring_) > 0) {
+        restart_tight_loop = true;
+      }
     }
 
     if (restart_tight_loop) {

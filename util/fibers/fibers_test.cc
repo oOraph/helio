@@ -958,6 +958,34 @@ TEST_P(ProactorTest, BusyFiberQueueDoesNotStarveTimersOrBriefTasks) {
   EXPECT_TRUE(brief_progressed_under_load);
 }
 
+TEST_P(ProactorTest, BusyBackgroundFiberDoesNotStarveTimers) {
+  constexpr unsigned kSleeps = 20;
+  constexpr auto kSleep = 5ms;
+  Fiber background;
+  atomic<bool> running{true};
+  chrono::steady_clock::duration elapsed{};
+
+  proactor()->Await([&] {
+    // Keep the background fiber runnable: the scheduler must not put it to sleep.
+    detail::FiberActive()->scheduler()->UpdateConfig(
+        &detail::Scheduler::Config::background_sleep_prob, 0);
+    background = Fiber(Fiber::Opts{.priority = FiberPriority::BACKGROUND, .name = "busy_bg"}, [&] {
+      while (running)
+        ThisFiber::Yield();
+    });
+    // Each wake leaves the last timer poll right before the busy-poll timestamp.
+    const auto start = chrono::steady_clock::now();
+    for (unsigned i = 0; i < kSleeps; ++i)
+      ThisFiber::SleepFor(kSleep);
+    elapsed = chrono::steady_clock::now() - start;
+    running = false;
+    background.Join();
+  });
+
+  // Timers are polled every 3ms while the loop stays busy.
+  EXPECT_LT(elapsed, kSleeps * (kSleep + 6ms));
+}
+
 TEST_P(ProactorTest, DispatchTest) {
   CondVarAny cnd1, cnd2;
   Mutex mu;
